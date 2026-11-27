@@ -1,0 +1,23 @@
+[package]
+name = "oo7-nm-agent"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[dependencies]
+oo7 = { version = "0.6", features = ["tracing"] }
+tokio = { version = "1", features = [
+  "io-util",
+  "macros",
+  "process",
+  "rt-multi-thread",
+  "sync",
+  "time",
+] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = [
+  "fmt",
+  "env-filter",
+] }
+zbus = { version = "5", default-features = false, features = ["tokio"] }

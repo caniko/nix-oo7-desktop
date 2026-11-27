@@ -1,0 +1,843 @@
+--- a/cli/src/main.rs
++++ b/cli/src/main.rs
+@@ -274,6 +274,9 @@
+ 
+ #[derive(Subcommand)]
+ enum Commands {
++    /// Validate an existing v1 keyring password from a private stdin pipe.
++    /// No D-Bus connection, migration, writeback, or item output is performed.
++    VerifyFile { path: PathBuf },
+     #[command(
+         name = "delete",
+         about = "Delete a secret",
+@@ -370,14 +373,30 @@
+ 
+ impl Commands {
+     async fn execute(self, args: Arguments) -> Result<(), Error> {
++        if let Self::VerifyFile { path } = &self {
++            use std::io::Read;
++            if std::io::stdin().is_terminal() || args.secret.is_some() {
++                return Err(Error::new("Verification requires a private stdin pipe"));
++            }
++            let mut buffer = Vec::new();
++            let result = std::io::stdin().take(4097).read_to_end(&mut buffer);
++            // oo7::Secret owns and zeroizes even a partial read on an error.
++            let secret = oo7::Secret::from(buffer);
++            result?;
++            if secret.as_bytes().is_empty() || secret.as_bytes().len() > 4096 {
++                return Err(Error::new("Invalid verification password"));
++            }
++            verify_file(path, secret).await?;
++            return Ok(());
++        }
+         let service = Service::new().await?;
+         if args.app_id.is_some() && args.keyring.is_some() {
+             return Err(Error::new(
+                 "Only one of application ID or keyring can be specified at a time.",
+             ));
+         }
+-        // We get the secret first from the app-id, then if the --keyring is set, we try
+-        // to use the --secret variable.
++        // We get the secret first from the app-id, then if the --keyring is
++        // set, we try to use the --secret variable.
+         let (secret, path) = if let Some(app_id) = &args.app_id {
+             let default_collection = service.default_collection().await?;
+             let secret = if let Some(item) = default_collection
+@@ -392,8 +411,8 @@
+                 ));
+             };
+ 
+-            // That is the path used by libsecret/oo7, how does it work with kwallet for
+-            // example?
++            // That is the path used by libsecret/oo7, how does it work with
++            // kwallet for example?
+             let path = home().map(|mut path| {
+                 path.push(".var/app");
+                 path.push(app_id.to_string());
+@@ -452,6 +471,7 @@
+         };
+ 
+         let output = match self {
++            Self::VerifyFile { .. } => unreachable!("handled before connecting to D-Bus"),
+             Commands::Delete { attributes } => {
+                 match keyring {
+                     Keyring::Collection(collection) => {
+@@ -747,6 +767,21 @@
+     Ok(())
+ }
+ 
++async fn verify_file(path: &std::path::Path, secret: oo7::Secret) -> Result<(), Error> {
++    let keyring = oo7::file::LockedKeyring::load(path).await?;
++    // The native validate_secret accepts an empty keyring with any password,
++    // and validates only one item in nonempty keyrings. Enrollment requires
++    // positive authentication and intact contents, without writing anything.
++    if keyring.items().await?.is_empty() {
++        return Err(Error::new("Empty keyrings cannot authenticate an enrollment password"));
++    }
++    let keyring = keyring.unlock(secret).await?;
++    if keyring.all_items().await?.iter().any(Result::is_err) {
++        return Err(Error::new("Keyring verification found corrupt items"));
++    }
++    Ok(())
++}
++
+ // Copy from /client/src/file/api/mod.rs
+ fn data_dir() -> Option<PathBuf> {
+     std::env::var_os("XDG_DATA_HOME")
+@@ -761,3 +796,25 @@
+         .and_then(|h| if h.is_empty() { None } else { Some(h) })
+         .map(PathBuf::from)
+ }
++
++#[cfg(test)]
++mod verification_tests {
++    use super::*;
++
++    #[tokio::test]
++    async fn verifies_all_existing_items_without_writeback_and_rejects_empty_keyrings() {
++        let directory = std::env::temp_dir().join(format!("oo7-verifier-test-{}", std::process::id()));
++        std::fs::create_dir(&directory).unwrap();
++        let path = directory.join("keyrings/v1/login.keyring");
++        let keyring = oo7::file::UnlockedKeyring::open_at(&directory, "login", oo7::Secret::text("synthetic-password")).await.unwrap();
++        keyring.write().await.unwrap();
++        assert!(verify_file(&path, oo7::Secret::text("synthetic-password")).await.is_err());
++        keyring.create_item("synthetic item", &[("application", "test")], oo7::Secret::text("synthetic-value"), false).await.unwrap();
++        keyring.write().await.unwrap();
++        let before = std::fs::read(&path).unwrap();
++        assert!(verify_file(&path, oo7::Secret::text("synthetic-password")).await.is_ok());
++        assert!(verify_file(&path, oo7::Secret::text("wrong-password")).await.is_err());
++        assert_eq!(std::fs::read(&path).unwrap(), before);
++        std::fs::remove_dir_all(directory).unwrap();
++    }
++}
+--- a/pam/src/lib.rs
++++ b/pam/src/lib.rs
+@@ -6,6 +6,7 @@
+ mod ffi;
+ mod protocol;
+ mod socket;
++mod tpm;
+ 
+ use std::{
+     ffi::CStr,
+@@ -121,6 +122,9 @@
+     _argc: c_int,
+     _argv: *mut *const c_char,
+ ) -> c_int {
++    if let Some(result) = unsafe { tpm::authenticate(pamh) } {
++        return result;
++    }
+     // Initialize journald logging for PAM module
+     // PAM modules should log to journald/syslog, not stdout/stderr
+     if let Ok(layer) = tracing_journald::layer() {
+@@ -237,6 +241,10 @@
+         }
+     }
+ 
++    if let Some(result) = unsafe { tpm::open(pamh, auto_start) } {
++        return result;
++    }
++
+     let mut password_ptr: *const std::os::raw::c_void = std::ptr::null();
+     let ret = unsafe {
+         ffi::pam_get_data(
+@@ -297,11 +305,15 @@
+ /// PAM session closing entry point
+ #[unsafe(no_mangle)]
+ pub extern "C" fn pam_sm_close_session(
+-    _pamh: *mut pam_handle_t,
++    pamh: *mut pam_handle_t,
+     _flags: c_int,
+     _argc: c_int,
+     _argv: *mut *const c_char,
+ ) -> c_int {
++    // SAFETY: PAM supplies the handle for the duration of this session hook.
++    unsafe {
++        tpm::close(pamh);
++    }
+     PAM_SUCCESS
+ }
+ 
+@@ -314,6 +326,9 @@
+     _argc: c_int,
+     _argv: *mut *const c_char,
+ ) -> c_int {
++    if unsafe { tpm::managed(pamh) } {
++        return PAM_IGNORE;
++    }
+     if let Ok(layer) = tracing_journald::layer() {
+         use tracing_subscriber::layer::SubscriberExt;
+         let subscriber = tracing_subscriber::registry().with(layer);
+--- a/pam/src/socket.rs
++++ b/pam/src/socket.rs
+@@ -81,6 +81,27 @@
+             Self::Timeout | Self::InvalidSocket(_) => None,
+         }
+     }
++}
++
++/// Keep the root peer for warm TPM handoffs. The upstream sender normally
++/// drops UID first; that path remains necessary only to start the user helper.
++pub fn send_tpm_secret_to_daemon(
++    message: PamMessage,
++    uid: u32,
++    gid: u32,
++    auto_start: bool,
++) -> Result<(), SocketError> {
++    let socket_path = PathBuf::from(format!("/run/user/{uid}/oo7-pam.sock"));
++    if socket_path.exists() {
++        let runtime = tokio::runtime::Runtime::new().map_err(SocketError::Connect)?;
++        return runtime.block_on(send_secret_to_daemon_async(
++            message,
++            uid,
++            false,
++            Some(socket_path),
++        ));
++    }
++    send_secret_to_daemon(message, uid, gid, auto_start)
+ }
+ 
+ pub fn send_secret_to_daemon(
+@@ -117,7 +138,8 @@
+         }
+         0 => {
+             unsafe {
+-                if libc::setgid(gid) < 0
++                if libc::setgroups(0, std::ptr::null()) < 0
++                    || libc::setgid(gid) < 0
+                     || libc::setuid(uid) < 0
+                     || libc::setegid(gid) < 0
+                     || libc::seteuid(uid) < 0
+@@ -325,6 +347,11 @@
+ 
+     tracing::debug!("Connected to daemon socket");
+ 
++    let tpm = message.new_secret.starts_with(b"oo7-tpm-v1\0");
++    if tpm && stream.peer_cred().map_err(SocketError::Connect)?.uid() != uid {
++        return Err(SocketError::InvalidSocket("daemon peer UID mismatch".into()));
++    }
++
+     tracing::debug!("Sending message for user {}", message.username);
+     let message_bytes = Zeroizing::new(message.to_bytes().map_err(SocketError::Serialize)?);
+ 
+@@ -355,6 +382,9 @@
+     {
+         Ok(Ok(_)) => {
+             let length = u32::from_le_bytes(length_bytes) as usize;
++            if length > 16 * 1024 {
++                return Err(SocketError::InvalidSocket("daemon response exceeds limit".into()));
++            }
+             let mut response_bytes = vec![0u8; length];
+             if let Ok(Ok(_)) = timeout(
+                 Duration::from_millis(SOCKET_TIMEOUT_MS),
+@@ -367,15 +397,22 @@
+                         tracing::debug!("Daemon accepted secret");
+                     }
+                     Ok(response) => {
++                        if tpm {
++                            return Err(SocketError::InvalidSocket("daemon rejected TPM handoff".into()));
++                        }
+                         tracing::warn!("Daemon rejected secret: {}", response.error_message);
+                     }
+                     Err(e) => {
++                        if tpm { return Err(SocketError::Serialize(e)); }
+                         tracing::warn!("Failed to parse daemon response: {e}");
+                     }
+                 }
++            } else if tpm {
++                return Err(SocketError::Timeout);
+             }
+         }
+         _ => {
++            if tpm { return Err(SocketError::Timeout); }
+             tracing::debug!("No response from daemon");
+         }
+     }
+@@ -388,6 +425,31 @@
+     use tokio::{io::AsyncReadExt, net::UnixListener};
+ 
+     use super::*;
++
++    #[tokio::test]
++    async fn tpm_sender_requires_a_bounded_positive_daemon_acknowledgement() {
++        for reply in [Some(false), Some(true), None] {
++            let temp = tempfile::tempdir().unwrap();
++            let path = temp.path().join("pam.sock");
++            let listener = UnixListener::bind(&path).unwrap();
++            let server = tokio::spawn(async move {
++                let (mut stream, _) = listener.accept().await.unwrap();
++                let length = stream.read_u32_le().await.unwrap();
++                let mut message = vec![0; length as usize];
++                stream.read_exact(&mut message).await.unwrap();
++                if let Some(accepted) = reply {
++                    let context = zvariant::serialized::Context::new_dbus(zvariant::LE, 0);
++                    let response = zvariant::to_bytes(context, &(accepted, "fixture")).unwrap();
++                    stream.write_u32_le(response.len() as u32).await.unwrap();
++                    stream.write_all(&response).await.unwrap();
++                }
++            });
++            let message = PamMessage::unlock("fixture".into(), b"oo7-tpm-v1\0fixture".to_vec());
++            let result = send_secret_to_daemon_async(message, unsafe { libc::getuid() }, false, Some(path)).await;
++            assert_eq!(result.is_ok(), reply == Some(true));
++            server.await.unwrap();
++        }
++    }
+ 
+     #[tokio::test]
+     async fn test_send_receive() -> Result<(), Box<dyn std::error::Error>> {
+--- a/server/src/lib.rs
++++ b/server/src/lib.rs
+@@ -15,6 +15,7 @@
+ pub(crate) mod prompt;
+ pub(crate) mod service;
+ pub(crate) mod session;
++pub(crate) mod tpm_bundle;
+ 
+ pub(crate) use service::Service;
+ 
+--- a/server/src/main.rs
++++ b/server/src/main.rs
+@@ -14,6 +14,7 @@
+ mod session;
+ #[cfg(test)]
+ mod tests;
++mod tpm_bundle;
+ 
+ use std::{
+     io::{IoSliceMut, IsTerminal, Read},
+@@ -151,7 +152,17 @@
+ 
+     tracing::info!("Starting {BINARY_NAME}");
+ 
+-    let res = Service::run(secret, args.replace).await;
++    let tpm = secret.as_ref().is_some_and(|s| s.as_bytes().starts_with(b"oo7-tpm-v1\0"));
++    let secrets = if let Some(secret) = secret {
++        if let Some(bundle) = secret.as_bytes().strip_prefix(b"oo7-tpm-v1\0") {
++            crate::tpm_bundle::decode(bundle)?
++        } else {
++            vec![secret]
++        }
++    } else {
++        vec![]
++    };
++    let res = Service::run_with_secrets(secrets, args.replace, tpm).await;
+     match res {
+         Ok(()) => (),
+         Err(Error::File(oo7::file::Error::IncorrectSecret)) if !args.login => {
+--- a/server/src/service/mod.rs
++++ b/server/src/service/mod.rs
+@@ -109,8 +109,9 @@
+         } else {
+             #[cfg(any(test, feature = "test-util"))]
+             {
+-                // For p2p test connections, use a dummy sender since p2p connections
+-                // don't have a bus to assign unique names
++                // For p2p test connections, use a dummy sender since p2p
++                // connections don't have a bus to assign unique
++                // names
+                 UniqueName::try_from(":p2p.test").unwrap()
+             }
+             #[cfg(not(any(test, feature = "test-util")))]
+@@ -268,7 +269,8 @@
+                 // The prompter will handle secret validation
+                 // Here we just perform the unlock operation
+ 
+-                // First, check for pending migrations (without holding collections lock)
++                // First, check for pending migrations (without holding
++                // collections lock)
+                 for object in &not_unlocked {
+                     let collection = {
+                         let collections = service.collections.lock().await;
+@@ -276,7 +278,8 @@
+                     };
+ 
+                     if let Some(collection) = collection {
+-                        // Check if this collection has a pending migration by name
++                        // Check if this collection has a pending migration by
++                        // name
+                         let migration_opt = {
+                             let pending = service.pending_migrations.lock().await;
+                             pending.get(collection.name()).cloned()
+@@ -289,7 +292,8 @@
+                                 migration_name
+                             );
+ 
+-                            // Attempt migration with the provided secret (no locks held)
++                            // Attempt migration with the provided secret (no
++                            // locks held)
+                             match migration.migrate(&service.data_dir, &secret).await {
+                                 Ok(unlocked_keyring) => {
+                                     tracing::info!(
+@@ -323,7 +327,8 @@
+                                         migration_name,
+                                         e
+                                     );
+-                                    // Leave in pending_migrations, try normal unlock
++                                    // Leave in pending_migrations, try normal
++                                    // unlock
+                                     let _ =
+                                         collection.set_locked(false, Some(secret.clone())).await;
+                                 }
+@@ -420,7 +425,8 @@
+                     match item.get_secret(session.clone()).await {
+                         Ok((secret,)) => {
+                             secrets.insert(item.path().clone().into(), secret);
+-                            // To avoid iterating through all the remaining collections, if the
++                            // To avoid iterating through all the remaining
++                            // collections, if the
+                             // items secrets are already retrieved.
+                             if secrets.len() == items.len() {
+                                 break 'outer;
+@@ -567,7 +573,16 @@
+         }
+     }
+ 
+-    pub async fn run(secret: Option<Secret>, request_replacement: bool) -> Result<(), Error> {
++    pub async fn run_with_secrets(
++        mut secrets: Vec<Secret>,
++        request_replacement: bool,
++        tpm: bool,
++    ) -> Result<(), Error> {
++        let secret = if tpm || secrets.is_empty() {
++            None
++        } else {
++            Some(secrets.remove(0))
++        };
+         // Compute data directory from environment variables
+         let data_dir = std::env::var_os("XDG_DATA_HOME")
+             .and_then(|h| if h.is_empty() { None } else { Some(h) })
+@@ -626,11 +641,16 @@
+         let discovered_keyrings = service.discover_keyrings(secret.clone()).await?;
+ 
+         service
+-            .initialize(connection, discovered_keyrings, secret, true)
++            .initialize(connection, discovered_keyrings, secret, !tpm)
+             .await?;
+ 
+         // Replay any secrets that the PAM listener buffered during startup
+         pam_listener_replay.replay_buffered_secrets().await;
++
++        for secret in &secrets {
++            pam_listener_replay.try_unlock_existing(secret).await?;
++        }
++        if tpm { pam_listener_replay.verify_tpm_unlock().await?; }
+ 
+         Ok(())
+     }
+@@ -870,8 +890,8 @@
+                 }
+             }
+ 
+-            // Migration failed or no secret - create locked placeholder and register for
+-            // pending migration
++            // Migration failed or no secret - create locked placeholder and
++            // register for pending migration
+             tracing::debug!(
+                 "Creating locked placeholder for KWallet keyring '{name}', will migrate on unlock",
+             );
+@@ -974,7 +994,8 @@
+                             unlocked.write().await?;
+                             tracing::info!("Wrote migrated keyring '{name}' to disk");
+ 
+-                            // Remove the v0 keyring file after successful migration
++                            // Remove the v0 keyring file after successful
++                            // migration
+                             if let Err(e) = tokio::fs::remove_file(path).await {
+                                 tracing::warn!(
+                                     "Failed to remove v0 keyring at {}: {e}",
+@@ -999,8 +1020,8 @@
+                     }
+                 }
+ 
+-                // Migration failed or no secret - create locked placeholder and register for
+-                // pending migration
++                // Migration failed or no secret - create locked placeholder and
++                // register for pending migration
+                 tracing::debug!(
+                     "Creating locked placeholder for v0 keyring '{}', will migrate on unlock",
+                     name
+@@ -1231,9 +1252,11 @@
+                     break;
+                 } else if let Some(item) = collection.item_from_path(&resolved).await {
+                     found = true;
+-                    // If collection is locked, can't perform any item lock/unlock operations
++                    // If collection is locked, can't perform any item
++                    // lock/unlock operations
+                     if collection_locked {
+-                        // Unlocking an item when collection is locked requires unlocking collection
++                        // Unlocking an item when collection is locked requires
++                        // unlocking collection
+                         if !locked {
+                             with_prompt.push(resolved.clone());
+                         } else {
+@@ -1433,7 +1456,8 @@
+         let signal_emitter = self.signal_emitter(service_path)?;
+         Service::collection_created(&signal_emitter, &collection_path).await?;
+ 
+-        // Emit PropertiesChanged for Collections property to invalidate client cache
++        // Emit PropertiesChanged for Collections property to invalidate client
++        // cache
+         self.collections_changed(&signal_emitter).await?;
+ 
+         tracing::info!(
+@@ -1550,7 +1574,8 @@
+                     let label = migration.label();
+                     let alias = migration.alias();
+ 
+-                    // Create a collection for this migrated keyring with unique label and alias
++                    // Create a collection for this migrated keyring with unique
++                    // label and alias
+                     let (unique_label, unique_alias) = {
+                         let collections = self.collections.lock().await;
+                         Self::make_unique_label_and_alias(&collections, label, alias)
+--- a/server/src/pam_listener/mod.rs
++++ b/server/src/pam_listener/mod.rs
+@@ -89,6 +89,7 @@
+     service: Service,
+     /// Current user's secret, used to unlock their keyring <username, secret>
+     user_secrets: Arc<RwLock<std::collections::HashMap<String, Secret>>>,
++    tpm_secrets: Arc<RwLock<Vec<Secret>>>,
+ }
+ 
+ impl PamListener {
+@@ -103,6 +104,7 @@
+             socket_path,
+             service,
+             user_secrets: Arc::new(RwLock::new(std::collections::HashMap::new())),
++            tpm_secrets: Arc::new(RwLock::new(Vec::new())),
+         }
+     }
+ 
+@@ -183,19 +185,44 @@
+         stream.read_exact(&mut length_bytes).await?;
+         let message_length = u32::from_le_bytes(length_bytes) as usize;
+ 
+-        let mut message_bytes = vec![0u8; message_length];
++        if message_length > 512 * 1024 {
++            return Err(Error::IO(std::io::Error::new(
++                std::io::ErrorKind::InvalidData,
++                "PAM message exceeds limit",
++            )));
++        }
++        let mut message_bytes = zeroize::Zeroizing::new(vec![0u8; message_length]);
+         stream.read_exact(&mut message_bytes).await?;
+ 
+         let message = PamMessage::from_bytes(&message_bytes)
+             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+ 
++        if message.new_secret.starts_with(b"oo7-tpm-v1\0") && peer_uid != 0 {
++            return Err(Error::IO(std::io::Error::new(
++                std::io::ErrorKind::PermissionDenied,
++                "TPM handoff requires a root peer",
++            )));
++        }
++
+         let response = match message.operation {
+             PamOperation::Unlock => {
+-                tracing::info!("Received unlock request for user: {}", message.username);
+-                tracing::debug!(
+-                    "Received secret of length {} bytes",
+-                    message.new_secret.len()
+-                );
++                if let Some(bundle) = message.new_secret.strip_prefix(b"oo7-tpm-v1\0") {
++                    let secrets = crate::tpm_bundle::decode(bundle)?;
++                    for secret in &secrets {
++                        self.try_unlock_existing(secret).await?;
++                    }
++                    if !self.service.collections.lock().await.is_empty() {
++                        self.verify_tpm_unlock().await?;
++                    } else {
++                        *self.tpm_secrets.write().await = secrets;
++                    }
++                    PamResponse::success()
++                } else {
++                    tracing::info!("Received unlock request for user: {}", message.username);
++                    tracing::debug!(
++                        "Received secret of length {} bytes",
++                        message.new_secret.len()
++                    );
+ 
+                 let secret = Secret::from(message.new_secret.to_vec());
+                 self.user_secrets
+@@ -203,21 +230,22 @@
+                     .await
+                     .insert(message.username.clone(), secret.clone());
+ 
+-                match self.try_unlock_collections(&secret).await {
+-                    Ok(_) => {
+-                        tracing::info!(
+-                            "Successfully unlocked collections for user: {}",
+-                            message.username
+-                        );
+-                        PamResponse::success()
+-                    }
+-                    Err(e) => {
+-                        tracing::warn!(
+-                            "Failed to unlock collections for user {}: {}",
+-                            message.username,
+-                            e
+-                        );
+-                        PamResponse::error(e.to_string())
++                    match self.try_unlock_collections(&secret).await {
++                        Ok(_) => {
++                            tracing::info!(
++                                "Successfully unlocked collections for user: {}",
++                                message.username
++                            );
++                            PamResponse::success()
++                        }
++                        Err(e) => {
++                            tracing::warn!(
++                                "Failed to unlock collections for user {}: {}",
++                                message.username,
++                                e
++                            );
++                            PamResponse::error(e.to_string())
++                        }
+                     }
+                 }
+             }
+@@ -276,6 +304,15 @@
+ 
+     /// Replay any secrets buffered before collections were initialized.
+     pub async fn replay_buffered_secrets(&self) {
++        for secret in self.tpm_secrets.read().await.iter() {
++            if self.try_unlock_existing(secret).await.is_err() {
++                tracing::warn!("Buffered TPM collection unlock failed");
++            }
++        }
++        if !self.tpm_secrets.read().await.is_empty() && self.verify_tpm_unlock().await.is_err() {
++            tracing::warn!("TPM bundle did not unlock every collection; collections were relocked");
++        }
++        self.tpm_secrets.write().await.clear();
+         let secrets = self.user_secrets.read().await;
+         if secrets.is_empty() {
+             return;
+@@ -292,12 +329,17 @@
+         }
+     }
+ 
+-    async fn try_unlock_collections(&self, secret: &Secret) -> Result<(), Error> {
++    pub(crate) async fn try_unlock_collections(&self, secret: &Secret) -> Result<(), Error> {
+         // First, try to migrate any pending v0 keyrings
+         let migrated = self.service.migrate_pending_keyrings(secret).await;
+         if !migrated.is_empty() {
+             tracing::info!("Migrated {} v0 keyring(s): {:?}", migrated.len(), migrated);
+         }
++
++        self.try_unlock_existing(secret).await
++    }
++
++    pub(crate) async fn try_unlock_existing(&self, secret: &Secret) -> Result<(), Error> {
+ 
+         let collections = self.service.collections.lock().await;
+ 
+@@ -314,6 +356,38 @@
+             }
+         }
+ 
++        Ok(())
++    }
++
++    pub(crate) async fn verify_tpm_unlock(&self) -> Result<(), Error> {
++        let collections: Vec<_> = self.service.collections.lock().await.values().cloned().collect();
++        let mut persistent = Vec::new();
++        for collection in collections {
++            if collection.alias().await != oo7::dbus::Service::SESSION_COLLECTION {
++                persistent.push(collection);
++            }
++        }
++        let mut complete = !persistent.is_empty();
++        for collection in &persistent {
++            complete &= !collection.is_locked().await;
++        }
++        if !complete {
++            let mut failed = false;
++            for collection in persistent {
++                if collection.set_locked(true, None).await.is_err()
++                    || !collection.is_locked().await
++                {
++                    failed = true;
++                }
++            }
++            if failed {
++                tracing::error!("TPM rollback failed; terminating to discard secret memory");
++                // Continue no service requests when rollback cannot be proven.
++                // The encrypted collection files are never rewritten here.
++                std::process::exit(1);
++            }
++            return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "Incomplete TPM collection unlock").into());
++        }
+         Ok(())
+     }
+ 
+@@ -398,7 +472,8 @@
+                     tracing::info!("Successfully changed password for collection: {}", path);
+                     changed_count += 1;
+ 
+-                    // Re-lock the collection if it was locked before we unlocked it
++                    // Re-lock the collection if it was locked before we
++                    // unlocked it
+                     drop(keyring_guard);
+                     if was_locked {
+                         if let Err(e) = collection.set_locked(true, None).await {
+--- a/server/src/pam_listener/tests.rs
++++ b/server/src/pam_listener/tests.rs
+@@ -2,6 +2,54 @@
+ use zbus::zvariant::serialized::Context;
+ 
+ use super::*;
++
++#[tokio::test]
++async fn tpm_replay_unlocks_every_enrolled_collection_without_migration_or_writeback() -> Result<(), Box<dyn std::error::Error>> {
++    let directory = tempfile::tempdir()?;
++    for (name, password) in [("login", "login-fixture"), ("work", "work-fixture")] {
++        let keyring = UnlockedKeyring::open_at(directory.path(), name, Secret::from(password)).await?;
++        keyring.create_item("fixture", &[("application", "test")], Secret::from("fixture-value"), false).await?;
++        keyring.write().await?;
++    }
++    let legacy = directory.path().join("keyrings/legacy.keyring");
++    std::fs::copy(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../client/fixtures/legacy.keyring"), &legacy)?;
++    let login = directory.path().join("keyrings/v1/login.keyring");
++    let work = directory.path().join("keyrings/v1/work.keyring");
++    let originals = [std::fs::read(&login)?, std::fs::read(&work)?, std::fs::read(&legacy)?];
++    let setup = crate::tests::TestServiceSetup::with_disk_keyrings(directory.path().to_owned(), None, None).await?;
++    let listener = PamListener::new(setup.server.clone());
++    assert!(listener.verify_tpm_unlock().await.is_err());
++    listener.try_unlock_existing(&Secret::from("login-fixture")).await?;
++    assert!(listener.verify_tpm_unlock().await.is_err(), "partial unlock must be refused and relocked");
++    for collection in setup.server.collections.lock().await.values() {
++        if collection.alias().await != oo7::dbus::Service::SESSION_COLLECTION { assert!(collection.is_locked().await); }
++    }
++    listener.try_unlock_existing(&Secret::from("login-fixture")).await?;
++    listener.try_unlock_existing(&Secret::from("work-fixture")).await?;
++    listener.verify_tpm_unlock().await?;
++    assert_eq!(setup.server.pending_migrations.lock().await.len(), 1);
++    assert_eq!([std::fs::read(&login)?, std::fs::read(&work)?, std::fs::read(&legacy)?], originals);
++    Ok(())
++}
++
++#[tokio::test]
++async fn same_user_cannot_claim_a_root_tpm_handoff_and_oversized_messages_are_rejected() {
++    use tokio::io::AsyncWriteExt;
++    assert_ne!(rustix::process::getuid().as_raw(), 0, "run this credential-boundary test as an unprivileged user");
++    let dir = tempfile::tempdir().unwrap();
++    let service = Service::new(dir.path().to_owned(), Some(dir.path().join("pam.sock")));
++    let listener = PamListener::new(service);
++    let (mut sender, receiver) = UnixStream::pair().unwrap();
++    let message = create_pam_message(PamOperation::Unlock, "fixture", b"", b"oo7-tpm-v1\0\x01\0\0\0\x03\0\0\0one");
++    sender.write_all(&message).await.unwrap();
++    let error = listener.handle_connection(receiver).await.unwrap_err();
++    assert!(error.to_string().contains("root peer"));
++    assert!(listener.tpm_secrets.read().await.is_empty());
++    let (mut sender, receiver) = UnixStream::pair().unwrap();
++    sender.write_all(&(512u32 * 1024 + 1).to_le_bytes()).await.unwrap();
++    let error = listener.handle_connection(receiver).await.unwrap_err();
++    assert!(error.to_string().contains("exceeds limit"));
++}
+ 
+ fn create_pam_message(
+     operation: PamOperation,
+@@ -26,6 +74,34 @@
+     result
+ }
+ 
++#[test]
++fn tpm_relock_failure_terminates_the_daemon() {
++    const CHILD: &str = "OO7_TPM_RELOCK_TEST_CHILD";
++    if std::env::var_os(CHILD).is_some() {
++        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
++            let directory = tempfile::tempdir().unwrap();
++            for (name, password) in [("login", "login-fixture"), ("work", "work-fixture")] {
++                let keyring = UnlockedKeyring::open_at(directory.path(), name, Secret::from(password)).await.unwrap();
++                keyring.create_item("fixture", &[("application", "test")], Secret::from("fixture-value"), false).await.unwrap();
++                keyring.write().await.unwrap();
++            }
++            let setup = crate::tests::TestServiceSetup::with_disk_keyrings(directory.path().to_owned(), None, None).await.unwrap();
++            let listener = PamListener::new(setup.server.clone());
++            listener.try_unlock_existing(&Secret::from("login-fixture")).await.unwrap();
++            // Locking memory succeeds, but signal publication now fails. Such
++            // errors must not be silently treated as a verified rollback.
++            setup.server.connection().clone().close().await.unwrap();
++            let _ = listener.verify_tpm_unlock().await;
++        });
++        return;
++    }
++    let status = std::process::Command::new(std::env::current_exe().unwrap())
++        .args(["--exact", "pam_listener::tests::tpm_relock_failure_terminates_the_daemon", "--nocapture"])
++        .env(CHILD, "1")
++        .status().unwrap();
++    assert_eq!(status.code(), Some(1), "failed relock must discard the daemon's secret memory");
++}
++
+ async fn send_pam_message(
+     socket_path: &std::path::Path,
+     message_bytes: &[u8],
+--- /dev/null
++++ b/server/src/tpm_bundle.rs
+@@ -0,0 +1,65 @@
++//! Version-one TPM handoff body: count(u32le), repeated len(u32le)/secret.
++//! Parsing is bounded and all decoded password storage is oo7::Secret-owned.
++
++use oo7::Secret;
++
++use crate::error::Error;
++
++fn invalid() -> Error {
++    std::io::Error::new(std::io::ErrorKind::InvalidData, "Invalid TPM handoff").into()
++}
++
++fn integer(input: &mut &[u8]) -> Result<usize, Error> {
++    let bytes = input.get(..4).ok_or_else(invalid)?;
++    let value = u32::from_le_bytes(bytes.try_into().map_err(|_| invalid())?);
++    *input = &input[4..];
++    Ok(value as usize)
++}
++
++pub fn decode(mut input: &[u8]) -> Result<Vec<Secret>, Error> {
++    let count = integer(&mut input)?;
++    if count == 0 || count > 32 {
++        return Err(invalid());
++    }
++    let mut secrets = Vec::with_capacity(count);
++    for _ in 0..count {
++        let length = integer(&mut input)?;
++        if length == 0 || length > 4096 {
++            return Err(invalid());
++        }
++        let bytes = input.get(..length).ok_or_else(invalid)?;
++        secrets.push(Secret::from(bytes.to_vec()));
++        input = &input[length..];
++    }
++    if !input.is_empty() {
++        return Err(invalid());
++    }
++    Ok(secrets)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn accepts_multiple_passwords_without_confusing_them_with_a_single_key() {
++        let keys = decode(b"\x02\0\0\0\x03\0\0\0one\x03\0\0\0two").unwrap();
++        assert_eq!(keys[0].as_bytes(), b"one");
++        assert_eq!(keys[1].as_bytes(), b"two");
++    }
++
++    #[test]
++    fn malformed_truncated_empty_oversized_and_trailing_payloads_are_rejected() {
++        for payload in [
++            b"".as_slice(),
++            b"\x01\0\0\0",
++            b"\0\0\0\0",
++            b"\x21\0\0\0",
++            b"\x01\0\0\0\0\0\0\0",
++            b"\x01\0\0\0\0\x20\0\0",
++            b"\x01\0\0\0\x01\0\0\0ab",
++        ] {
++            assert!(decode(payload).is_err());
++        }
++    }
++}

@@ -1,0 +1,160 @@
+diff --git a/pam/src/lib.rs b/pam/src/lib.rs
+index ab8ea22..2851742 100644
+--- a/pam/src/lib.rs
++++ b/pam/src/lib.rs
+@@ -279,14 +279,14 @@ pub unsafe extern "C" fn pam_sm_open_session(
+-    // Send the secret to the oo7 daemon
+-    std::thread::spawn(move || {
+-        match send_secret_to_daemon(message, user_uid, user_gid, auto_start) {
+-            Ok(_) => {
+-                tracing::info!(
+-                    "Successfully sent secret to oo7 daemon for user: {}",
+-                    username
+-                );
+-            }
+-            Err(e) => {
+-                tracing::error!("Failed to send secret to oo7 daemon: {}", e);
+-            }
++    // Do not return to the rest of the PAM session stack until the daemon has
++    // accepted the secret or the login helper is listening. The upstream
++    // detached thread lets pam_systemd/session startup race this handoff.
++    match send_secret_to_daemon(message, user_uid, user_gid, auto_start) {
++        Ok(_) => {
++            tracing::info!(
++                "Successfully handed login secret to oo7 for user: {}",
++                username
++            );
++        }
++        Err(e) => {
++            tracing::error!("Failed to hand login secret to oo7: {}", e);
+         }
+-    });
++    }
+@@ -387,13 +387,11 @@ pub unsafe extern "C" fn pam_sm_chauthtok(
+-        std::thread::spawn(move || {
+-            match send_secret_to_daemon(message, user_uid, user_gid, false) {
+-                Ok(_) => {
+-                    tracing::info!(
+-                        "Successfully sent password change request to oo7 daemon for user: {}",
+-                        username
+-                    );
+-                }
+-                Err(e) => {
+-                    tracing::error!("Failed to send password change to oo7 daemon: {}", e);
+-                }
++        match send_secret_to_daemon(message, user_uid, user_gid, false) {
++            Ok(_) => {
++                tracing::info!(
++                    "Successfully handed password change to oo7 for user: {}",
++                    username
++                );
++            }
++            Err(e) => {
++                tracing::error!("Failed to hand password change to oo7: {}", e);
+             }
+-        });
++        }
+diff --git a/pam/src/socket.rs b/pam/src/socket.rs
+index 0011854..c7f32b5 100644
+--- a/pam/src/socket.rs
++++ b/pam/src/socket.rs
+@@ -21,3 +21,3 @@ struct SavedSignals {
+     sigpipe: libc::sigaction,
+-    sigchld: libc::sigaction,
++    sigmask: libc::sigset_t,
+ }
+@@ -28,13 +28,19 @@ impl SavedSignals {
+             let mut saved = Self {
+                 sigpipe: std::mem::zeroed(),
+-                sigchld: std::mem::zeroed(),
++                sigmask: std::mem::zeroed(),
+             };
+ 
+             let mut action: libc::sigaction = std::mem::zeroed();
+             action.sa_sigaction = libc::SIG_IGN;
+             libc::sigaction(libc::SIGPIPE, &action, &mut saved.sigpipe);
+ 
+-            action.sa_sigaction = libc::SIG_DFL;
+-            libc::sigaction(libc::SIGCHLD, &action, &mut saved.sigchld);
++            // Block SIGCHLD instead of resetting the handler to SIG_DFL.
++            // greetd waitpid()s its session child after pam_open_session;
++            // replacing SIGCHLD in the display-manager process races that.
++            let mut block: libc::sigset_t = std::mem::zeroed();
++            libc::sigemptyset(&mut block);
++            libc::sigaddset(&mut block, libc::SIGCHLD);
++            libc::sigprocmask(libc::SIG_BLOCK, &block, &mut saved.sigmask);
++            tracing::debug!("blocked SIGCHLD around oo7 helper fork");
+ 
+             saved
+@@ -47,6 +53,6 @@ impl Drop for SavedSignals {
+         unsafe {
+             libc::sigaction(libc::SIGPIPE, &self.sigpipe, std::ptr::null_mut());
+-            libc::sigaction(libc::SIGCHLD, &self.sigchld, std::ptr::null_mut());
++            libc::sigprocmask(libc::SIG_SETMASK, &self.sigmask, std::ptr::null_mut());
+         }
+     }
+ }
+@@ -207,9 +213,19 @@ fn start_login_helper(secret: &[u8]) -> Result<(), SocketError> {
+     }
+     let pipe_read = pipe_fds[0];
+     let pipe_write = pipe_fds[1];
++    let uid = unsafe { libc::getuid() };
++    let helper_socket = PathBuf::from(format!(
++        "/run/user/{uid}/oo7-daemon-login.sock"
++    ));
++
++    match std::fs::remove_file(&helper_socket) {
++        Ok(()) => {}
++        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
++        Err(e) => return Err(SocketError::Connect(e)),
++    }
+-
++
+     let saved_signals = SavedSignals::new();
+-
++
+     match unsafe { libc::fork() } {
+         -1 => {
+             drop(saved_signals);
+@@ -255,4 +269,39 @@ fn start_login_helper(secret: &[u8]) -> Result<(), SocketError> {
+             drop(saved_signals);
+-            tracing::info!("Started oo7-daemon-login with PID {child_pid}");
+-            Ok(())
++
++            // The daemon checks this socket only once during startup. Wait
++            // until the helper is actually listening before allowing the PAM
++            // stack (and therefore the graphical session) to continue.
++            for _ in 0..100 {
++                match helper_socket.symlink_metadata() {
++                    Ok(meta)
++                        if meta.file_type().is_socket()
++                            && meta.uid() == uid =>
++                    {
++                        tracing::info!(
++                            "oo7-daemon-login is listening with PID {child_pid}"
++                        );
++                        return Ok(());
++                    }
++                    Ok(_) => {
++                        return Err(SocketError::InvalidSocket(format!(
++                            "{} is not the expected user-owned socket",
++                            helper_socket.display()
++                        )));
++                    }
++                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
++                        let mut status = 0;
++                        if unsafe { libc::waitpid(child_pid, &mut status, libc::WNOHANG) }
++                            == child_pid
++                        {
++                            return Err(SocketError::Connect(io::Error::other(
++                                "oo7-daemon-login exited before its socket was ready",
++                            )));
++                        }
++                        std::thread::sleep(Duration::from_millis(10));
++                    }
++                    Err(e) => return Err(SocketError::Connect(e)),
++                }
++            }
++
++            Err(SocketError::Timeout)
+         }
